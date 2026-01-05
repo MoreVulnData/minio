@@ -1,18 +1,19 @@
-/*
- * MinIO Cloud Storage, (C) 2015, 2016, 2017 MinIO, Inc.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// Copyright (c) 2015-2021 MinIO, Inc.
+//
+// This file is part of MinIO Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 package cmd
 
@@ -23,40 +24,38 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/inconshreveable/go-update"
-	xhttp "github.com/minio/minio/cmd/http"
-	"github.com/minio/minio/cmd/logger"
-	"github.com/minio/minio/pkg/env"
-	xnet "github.com/minio/minio/pkg/net"
-	_ "github.com/minio/sha256-simd" // Needed for sha256 hash verifier.
+	"github.com/klauspost/compress/zstd"
+	xhttp "github.com/minio/minio/internal/http"
+	"github.com/minio/minio/internal/logger"
+	"github.com/minio/pkg/v3/env"
+	xnet "github.com/minio/pkg/v3/net"
+	"github.com/minio/selfupdate"
+	gopsutilcpu "github.com/shirou/gopsutil/v3/cpu"
+	"github.com/valyala/bytebufferpool"
 )
 
 const (
-	minioReleaseTagTimeLayout = "2006-01-02T15-04-05Z"
-	minioOSARCH               = runtime.GOOS + "-" + runtime.GOARCH
-	minioReleaseURL           = "https://dl.min.io/server/minio/release/" + minioOSARCH + SlashSeparator
+	envMinisignPubKey = "MINIO_UPDATE_MINISIGN_PUBKEY"
+	updateTimeout     = 10 * time.Second
 )
 
 var (
 	// Newer official download info URLs appear earlier below.
-	minioReleaseInfoURLs = []string{
-		minioReleaseURL + "minio.sha256sum",
-		minioReleaseURL + "minio.shasum",
-	}
+	minioReleaseInfoURL = MinioReleaseURL + "minio.sha256sum"
 
 	// For windows our files have .exe additionally.
-	minioReleaseWindowsInfoURLs = []string{
-		minioReleaseURL + "minio.exe.sha256sum",
-		minioReleaseURL + "minio.exe.shasum",
-	}
+	minioReleaseWindowsInfoURL = MinioReleaseURL + "minio.exe.sha256sum"
 )
 
 // minioVersionToReleaseTime - parses a standard official release
@@ -74,19 +73,19 @@ func minioVersionToReleaseTime(version string) (releaseTime time.Time, err error
 // An official minio release tag looks like:
 // `RELEASE.2017-09-29T19-16-56Z`
 func releaseTimeToReleaseTag(releaseTime time.Time) string {
-	return "RELEASE." + releaseTime.Format(minioReleaseTagTimeLayout)
+	return "RELEASE." + releaseTime.Format(MinioReleaseTagTimeLayout)
 }
 
 // releaseTagToReleaseTime - reverse of `releaseTimeToReleaseTag()`
 func releaseTagToReleaseTime(releaseTag string) (releaseTime time.Time, err error) {
 	fields := strings.Split(releaseTag, ".")
-	if len(fields) < 2 || len(fields) > 3 {
+	if len(fields) < 2 || len(fields) > 4 {
 		return releaseTime, fmt.Errorf("%s is not a valid release tag", releaseTag)
 	}
 	if fields[0] != "RELEASE" {
 		return releaseTime, fmt.Errorf("%s is not a valid release tag", releaseTag)
 	}
-	return time.Parse(minioReleaseTagTimeLayout, fields[1])
+	return time.Parse(MinioReleaseTagTimeLayout, fields[1])
 }
 
 // getModTime - get the file modification time of `path`
@@ -99,7 +98,7 @@ func getModTime(path string) (t time.Time, err error) {
 
 	// Version is minio non-standard, we will use minio binary's
 	// ModTime as release time.
-	fi, err := os.Stat(absPath)
+	fi, err := Stat(absPath)
 	if err != nil {
 		return t, fmt.Errorf("Unable to get ModTime of %s. %w", absPath, err)
 	}
@@ -124,62 +123,61 @@ func GetCurrentReleaseTime() (releaseTime time.Time, err error) {
 // IsDocker - returns if the environment minio is running in docker or
 // not. The check is a simple file existence check.
 //
-// https://github.com/moby/moby/blob/master/daemon/initlayer/setup_unix.go#L25
+// https://github.com/moby/moby/blob/master/daemon/initlayer/setup_unix.go
+// https://github.com/containers/podman/blob/master/libpod/runtime.go
 //
-//     "/.dockerenv":      "file",
-//
+//	"/.dockerenv":        "file",
+//	"/run/.containerenv": "file",
 func IsDocker() bool {
-	if env.Get("MINIO_CI_CD", "") == "" {
-		_, err := os.Stat("/.dockerenv")
-		if os.IsNotExist(err) {
-			return false
+	var err error
+	for _, envfile := range []string{
+		"/.dockerenv",
+		"/run/.containerenv",
+	} {
+		_, err = os.Stat(envfile)
+		if err == nil {
+			return true
 		}
-
-		// Log error, as we will not propagate it to caller
-		logger.LogIf(GlobalContext, err)
-
-		return err == nil
 	}
-	return false
+	if osIsNotExist(err) {
+		// if none of the files are present we may be running inside
+		// CRI-O, Containerd etc..
+		// Fallback to our container specific ENVs if they are set.
+		return env.IsSet("MINIO_ACCESS_KEY_FILE")
+	}
+
+	// Log error, as we will not propagate it to caller
+	internalLogIf(GlobalContext, err)
+
+	return err == nil
 }
 
 // IsDCOS returns true if minio is running in DCOS.
 func IsDCOS() bool {
-	if env.Get("MINIO_CI_CD", "") == "" {
-		// http://mesos.apache.org/documentation/latest/docker-containerizer/
-		// Mesos docker containerizer sets this value
-		return env.Get("MESOS_CONTAINER_NAME", "") != ""
-	}
-	return false
-}
-
-// IsKubernetesReplicaSet returns true if minio is running in kubernetes replica set.
-func IsKubernetesReplicaSet() bool {
-	return IsKubernetes() && (env.Get("KUBERNETES_REPLICA_SET", "") != "")
+	// http://mesos.apache.org/documentation/latest/docker-containerizer/
+	// Mesos docker containerizer sets this value
+	return env.Get("MESOS_CONTAINER_NAME", "") != ""
 }
 
 // IsKubernetes returns true if minio is running in kubernetes.
 func IsKubernetes() bool {
-	if env.Get("MINIO_CI_CD", "") == "" {
-		// Kubernetes env used to validate if we are
-		// indeed running inside a kubernetes pod
-		// is KUBERNETES_SERVICE_HOST but in future
-		// we might need to enhance this.
-		return env.Get("KUBERNETES_SERVICE_HOST", "") != ""
-	}
-	return false
+	// Kubernetes env used to validate if we are
+	// indeed running inside a kubernetes pod
+	// is KUBERNETES_SERVICE_HOST
+	// https://github.com/kubernetes/kubernetes/blob/master/pkg/kubelet/kubelet_pods.go#L541
+	return env.Get("KUBERNETES_SERVICE_HOST", "") != ""
 }
 
 // IsBOSH returns true if minio is deployed from a bosh package
 func IsBOSH() bool {
 	// "/var/vcap/bosh" exists in BOSH deployed instance.
 	_, err := os.Stat("/var/vcap/bosh")
-	if os.IsNotExist(err) {
+	if osIsNotExist(err) {
 		return false
 	}
 
 	// Log error, as we will not propagate it to caller
-	logger.LogIf(GlobalContext, err)
+	internalLogIf(GlobalContext, err)
 
 	return err == nil
 }
@@ -189,18 +187,18 @@ func IsBOSH() bool {
 // Check if this is Helm package installation and report helm chart version
 func getHelmVersion(helmInfoFilePath string) string {
 	// Read the file exists.
-	helmInfoFile, err := os.Open(helmInfoFilePath)
+	helmInfoFile, err := Open(helmInfoFilePath)
 	if err != nil {
 		// Log errors and return "" as MinIO can be deployed
 		// without Helm charts as well.
-		if !os.IsNotExist(err) {
+		if !osIsNotExist(err) {
 			reqInfo := (&logger.ReqInfo{}).AppendTags("helmInfoFilePath", helmInfoFilePath)
 			ctx := logger.SetReqInfo(GlobalContext, reqInfo)
-			logger.LogIf(ctx, err)
+			internalLogIf(ctx, err)
 		}
 		return ""
 	}
-
+	defer helmInfoFile.Close()
 	scanner := bufio.NewScanner(helmInfoFile)
 	for scanner.Scan() {
 		if strings.Contains(scanner.Text(), "chart=") {
@@ -220,23 +218,27 @@ func IsSourceBuild() bool {
 	return err != nil
 }
 
+// IsPCFTile returns if server is running in PCF
+func IsPCFTile() bool {
+	return env.Get("MINIO_PCF_TILE_VERSION", "") != ""
+}
+
 // DO NOT CHANGE USER AGENT STYLE.
 // The style should be
 //
-//   MinIO (<OS>; <ARCH>[; <MODE>][; dcos][; kubernetes][; docker][; source]) MinIO/<VERSION> MinIO/<RELEASE-TAG> MinIO/<COMMIT-ID> [MinIO/universe-<PACKAGE-NAME>] [MinIO/helm-<HELM-VERSION>]
+//	MinIO (<OS>; <ARCH>[; <MODE>][; dcos][; kubernetes][; docker][; source]) MinIO/<VERSION> MinIO/<RELEASE-TAG> MinIO/<COMMIT-ID> [MinIO/universe-<PACKAGE-NAME>] [MinIO/helm-<HELM-VERSION>]
 //
 // Any change here should be discussed by opening an issue at
 // https://github.com/minio/minio/issues.
 func getUserAgent(mode string) string {
-
 	userAgentParts := []string{}
 	// Helper function to concisely append a pair of strings to a
 	// the user-agent slice.
 	uaAppend := func(p, q string) {
 		userAgentParts = append(userAgentParts, p, q)
 	}
-
-	uaAppend("MinIO (", runtime.GOOS)
+	uaAppend(MinioUAName, " (")
+	uaAppend("", runtime.GOOS)
 	uaAppend("; ", runtime.GOARCH)
 	if mode != "" {
 		uaAppend("; ", mode)
@@ -257,14 +259,14 @@ func getUserAgent(mode string) string {
 		uaAppend("; ", "source")
 	}
 
-	uaAppend(") MinIO/", Version)
-	uaAppend(" MinIO/", ReleaseTag)
-	uaAppend(" MinIO/", CommitID)
+	uaAppend(" ", Version)
+	uaAppend(" ", ReleaseTag)
+	uaAppend(" ", CommitID)
 	if IsDCOS() {
 		universePkgVersion := env.Get("MARATHON_APP_LABEL_DCOS_PACKAGE_VERSION", "")
 		// On DC/OS environment try to the get universe package version.
 		if universePkgVersion != "" {
-			uaAppend(" MinIO/universe-", universePkgVersion)
+			uaAppend(" universe-", universePkgVersion)
 		}
 	}
 
@@ -272,20 +274,45 @@ func getUserAgent(mode string) string {
 		// In Kubernetes environment, try to fetch the helm package version
 		helmChartVersion := getHelmVersion("/podinfo/labels")
 		if helmChartVersion != "" {
-			uaAppend(" MinIO/helm-", helmChartVersion)
+			uaAppend(" helm-", helmChartVersion)
+		}
+		// In Kubernetes environment, try to fetch the Operator, VSPHERE plugin version
+		opVersion := env.Get("MINIO_OPERATOR_VERSION", "")
+		if opVersion != "" {
+			uaAppend(" operator-", opVersion)
+		}
+		vsphereVersion := env.Get("MINIO_VSPHERE_PLUGIN_VERSION", "")
+		if vsphereVersion != "" {
+			uaAppend(" vsphere-plugin-", vsphereVersion)
 		}
 	}
 
-	pcfTileVersion := env.Get("MINIO_PCF_TILE_VERSION", "")
-	if pcfTileVersion != "" {
-		uaAppend(" MinIO/pcf-tile-", pcfTileVersion)
+	if IsPCFTile() {
+		pcfTileVersion := env.Get("MINIO_PCF_TILE_VERSION", "")
+		if pcfTileVersion != "" {
+			uaAppend(" pcf-tile-", pcfTileVersion)
+		}
 	}
+	uaAppend("; ", "")
+
+	if cpus, err := gopsutilcpu.Info(); err == nil && len(cpus) > 0 {
+		cpuMap := make(map[string]struct{}, len(cpus))
+		coreMap := make(map[string]struct{}, len(cpus))
+		for i := range cpus {
+			cpuMap[cpus[i].PhysicalID] = struct{}{}
+			coreMap[cpus[i].CoreID] = struct{}{}
+		}
+		cpu := cpus[0]
+		uaAppend(" CPU ", fmt.Sprintf("(total_cpus:%d, total_cores:%d; vendor:%s; family:%s; model:%s; stepping:%d; model_name:%s)",
+			len(cpuMap), len(coreMap), cpu.VendorID, cpu.Family, cpu.Model, cpu.Stepping, cpu.ModelName))
+	}
+	uaAppend(")", "")
 
 	return strings.Join(userAgentParts, "")
 }
 
-func downloadReleaseURL(releaseChecksumURL string, timeout time.Duration, mode string) (content string, err error) {
-	req, err := http.NewRequest(http.MethodGet, releaseChecksumURL, nil)
+func downloadReleaseURL(u *url.URL, timeout time.Duration, mode string) (content string, err error) {
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
 		return content, AdminError{
 			Code:       AdminUpdateUnexpectedFailure,
@@ -298,7 +325,7 @@ func downloadReleaseURL(releaseChecksumURL string, timeout time.Duration, mode s
 	client := &http.Client{Transport: getUpdateTransport(timeout)}
 	resp, err := client.Do(req)
 	if err != nil {
-		if xnet.IsNetworkOrHostDown(err) {
+		if xnet.IsNetworkOrHostDown(err, false) {
 			return content, AdminError{
 				Code:       AdminUpdateURLNotReachable,
 				Message:    err.Error(),
@@ -314,7 +341,7 @@ func downloadReleaseURL(releaseChecksumURL string, timeout time.Duration, mode s
 	if resp == nil {
 		return content, AdminError{
 			Code:       AdminUpdateUnexpectedFailure,
-			Message:    fmt.Sprintf("No response from server to download URL %s", releaseChecksumURL),
+			Message:    fmt.Sprintf("No response from server to download URL %s", u),
 			StatusCode: http.StatusInternalServerError,
 		}
 	}
@@ -323,11 +350,12 @@ func downloadReleaseURL(releaseChecksumURL string, timeout time.Duration, mode s
 	if resp.StatusCode != http.StatusOK {
 		return content, AdminError{
 			Code:       AdminUpdateUnexpectedFailure,
-			Message:    fmt.Sprintf("Error downloading URL %s. Response: %v", releaseChecksumURL, resp.Status),
+			Message:    fmt.Sprintf("Error downloading URL %s. Response: %v", u, resp.Status),
 			StatusCode: resp.StatusCode,
 		}
 	}
-	contentBytes, err := ioutil.ReadAll(resp.Body)
+
+	contentBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return content, AdminError{
 			Code:       AdminUpdateUnexpectedFailure,
@@ -339,22 +367,23 @@ func downloadReleaseURL(releaseChecksumURL string, timeout time.Duration, mode s
 	return string(contentBytes), nil
 }
 
-// DownloadReleaseData - downloads release data from minio official server.
-func DownloadReleaseData(timeout time.Duration, mode string) (data string, err error) {
-	releaseURLs := minioReleaseInfoURLs
-	if runtime.GOOS == globalWindowsOSName {
-		releaseURLs = minioReleaseWindowsInfoURLs
+func releaseInfoToReleaseTime(releaseInfo string) (releaseTime time.Time, err error) {
+	// Split release of style minio.RELEASE.2019-08-21T19-40-07Z.<hotfix>
+	nfields := strings.SplitN(releaseInfo, ".", 2)
+	if len(nfields) != 2 {
+		err = fmt.Errorf("Unknown release information `%s`", releaseInfo)
+		return releaseTime, err
+	}
+	if nfields[0] != "minio" {
+		err = fmt.Errorf("Unknown release `%s`", releaseInfo)
+		return releaseTime, err
 	}
 
-	return func() (data string, err error) {
-		for _, url := range releaseURLs {
-			data, err = downloadReleaseURL(url, timeout, mode)
-			if err == nil {
-				return data, nil
-			}
-		}
-		return data, err
-	}()
+	releaseTime, err = releaseTagToReleaseTime(nfields[1])
+	if err != nil {
+		err = fmt.Errorf("Unknown release tag format. %w", err)
+	}
+	return releaseTime, err
 }
 
 // parseReleaseData - parses release info file content fetched from
@@ -365,7 +394,7 @@ func DownloadReleaseData(timeout time.Duration, mode string) (data string, err e
 // fbe246edbd382902db9a4035df7dce8cb441357d minio.RELEASE.2016-10-07T01-16-39Z.<hotfix_optional>
 //
 // The second word must be `minio.` appended to a standard release tag.
-func parseReleaseData(data string) (sha256Hex string, releaseTime time.Time, err error) {
+func parseReleaseData(data string) (sha256Sum []byte, releaseTime time.Time, releaseInfo string, err error) {
 	defer func() {
 		if err != nil {
 			err = AdminError{
@@ -379,63 +408,52 @@ func parseReleaseData(data string) (sha256Hex string, releaseTime time.Time, err
 	fields := strings.Fields(data)
 	if len(fields) != 2 {
 		err = fmt.Errorf("Unknown release data `%s`", data)
-		return sha256Hex, releaseTime, err
+		return sha256Sum, releaseTime, releaseInfo, err
 	}
 
-	sha256Hex = fields[0]
-	releaseInfo := fields[1]
-
-	// Split release of style minio.RELEASE.2019-08-21T19-40-07Z.<hotfix>
-	nfields := strings.SplitN(releaseInfo, ".", 2)
-	if len(nfields) != 2 {
-		err = fmt.Errorf("Unknown release information `%s`", releaseInfo)
-		return sha256Hex, releaseTime, err
-	}
-	if nfields[0] != "minio" {
-		err = fmt.Errorf("Unknown release `%s`", releaseInfo)
-		return sha256Hex, releaseTime, err
-	}
-
-	releaseTime, err = releaseTagToReleaseTime(nfields[1])
+	sha256Sum, err = hex.DecodeString(fields[0])
 	if err != nil {
-		err = fmt.Errorf("Unknown release tag format. %w", err)
+		return sha256Sum, releaseTime, releaseInfo, err
 	}
 
-	return sha256Hex, releaseTime, err
-}
+	releaseInfo = fields[1]
 
-const updateTimeout = 10 * time.Second
+	releaseTime, err = releaseInfoToReleaseTime(releaseInfo)
+	return sha256Sum, releaseTime, releaseInfo, err
+}
 
 func getUpdateTransport(timeout time.Duration) http.RoundTripper {
 	var updateTransport http.RoundTripper = &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           xhttp.NewCustomDialContext(timeout, timeout),
+		DialContext:           xhttp.NewInternodeDialContext(timeout, globalTCPOptions),
 		IdleConnTimeout:       timeout,
 		TLSHandshakeTimeout:   timeout,
 		ExpectContinueTimeout: timeout,
 		TLSClientConfig: &tls.Config{
-			RootCAs: globalRootCAs,
+			RootCAs:            globalRootCAs,
+			ClientSessionCache: tls.NewLRUClientSessionCache(tlsClientSessionCacheSize),
 		},
 		DisableCompression: true,
 	}
 	return updateTransport
 }
 
-func getLatestReleaseTime(timeout time.Duration, mode string) (sha256Hex string, releaseTime time.Time, err error) {
-	data, err := DownloadReleaseData(timeout, mode)
+func getLatestReleaseTime(u *url.URL, timeout time.Duration, mode string) (sha256Sum []byte, releaseTime time.Time, err error) {
+	data, err := downloadReleaseURL(u, timeout, mode)
 	if err != nil {
-		return sha256Hex, releaseTime, err
+		return sha256Sum, releaseTime, err
 	}
 
-	return parseReleaseData(data)
+	sha256Sum, releaseTime, _, err = parseReleaseData(data)
+	return sha256Sum, releaseTime, err
 }
 
 const (
 	// Kubernetes deployment doc link.
-	kubernetesDeploymentDoc = "https://docs.min.io/docs/deploy-minio-on-kubernetes"
+	kubernetesDeploymentDoc = "https://docs.min.io/community/minio-object-store/operations/deployments/kubernetes.html"
 
 	// Mesos deployment doc link.
-	mesosDeploymentDoc = "https://docs.min.io/docs/deploy-minio-on-dc-os"
+	mesosDeploymentDoc = "https://docs.min.io/community/minio-object-store/operations/deployments/kubernetes.html"
 )
 
 func getDownloadURL(releaseTag string) (downloadURL string) {
@@ -454,55 +472,24 @@ func getDownloadURL(releaseTag string) (downloadURL string) {
 	// Check if we are docker environment, return docker update command
 	if IsDocker() {
 		// Construct release tag name.
-		return fmt.Sprintf("docker pull minio/minio:%s", releaseTag)
+		return fmt.Sprintf("podman pull quay.io/minio/minio:%s", releaseTag)
 	}
 
 	// For binary only installations, we return link to the latest binary.
 	if runtime.GOOS == "windows" {
-		return minioReleaseURL + "minio.exe"
+		return MinioReleaseURL + "minio.exe"
 	}
 
-	return minioReleaseURL + "minio"
+	return MinioReleaseURL + "minio"
 }
 
-func getUpdateInfo(timeout time.Duration, mode string) (updateMsg string, sha256Hex string, currentReleaseTime, latestReleaseTime time.Time, err error) {
-	currentReleaseTime, err = GetCurrentReleaseTime()
-	if err != nil {
-		return updateMsg, sha256Hex, currentReleaseTime, latestReleaseTime, err
-	}
-
-	sha256Hex, latestReleaseTime, err = getLatestReleaseTime(timeout, mode)
-	if err != nil {
-		return updateMsg, sha256Hex, currentReleaseTime, latestReleaseTime, err
-	}
-
-	var older time.Duration
-	var downloadURL string
-	if latestReleaseTime.After(currentReleaseTime) {
-		older = latestReleaseTime.Sub(currentReleaseTime)
-		downloadURL = getDownloadURL(releaseTimeToReleaseTag(latestReleaseTime))
-	}
-
-	return prepareUpdateMessage(downloadURL, older), sha256Hex, currentReleaseTime, latestReleaseTime, nil
-}
-
-func doUpdate(updateURL, sha256Hex, mode string) (err error) {
-	var sha256Sum []byte
-	sha256Sum, err = hex.DecodeString(sha256Hex)
-	if err != nil {
-		return AdminError{
-			Code:       AdminUpdateUnexpectedFailure,
-			Message:    err.Error(),
-			StatusCode: http.StatusInternalServerError,
-		}
-	}
-
+func getUpdateReaderFromURL(u *url.URL, transport http.RoundTripper, mode string) (io.ReadCloser, error) {
 	clnt := &http.Client{
-		Transport: getUpdateTransport(30 * time.Second),
+		Transport: transport,
 	}
-	req, err := http.NewRequest(http.MethodGet, updateURL, nil)
+	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
-		return AdminError{
+		return nil, AdminError{
 			Code:       AdminUpdateUnexpectedFailure,
 			Message:    err.Error(),
 			StatusCode: http.StatusInternalServerError,
@@ -513,29 +500,130 @@ func doUpdate(updateURL, sha256Hex, mode string) (err error) {
 
 	resp, err := clnt.Do(req)
 	if err != nil {
-		if xnet.IsNetworkOrHostDown(err) {
-			return AdminError{
+		if xnet.IsNetworkOrHostDown(err, false) {
+			return nil, AdminError{
 				Code:       AdminUpdateURLNotReachable,
 				Message:    err.Error(),
 				StatusCode: http.StatusServiceUnavailable,
 			}
 		}
-		return AdminError{
+		return nil, AdminError{
 			Code:       AdminUpdateUnexpectedFailure,
 			Message:    err.Error(),
 			StatusCode: http.StatusInternalServerError,
 		}
 	}
-	defer xhttp.DrainBody(resp.Body)
+	return resp.Body, nil
+}
 
-	// FIXME: add support for gpg verification as well.
-	if err = update.Apply(resp.Body,
-		update.Options{
-			Hash:     crypto.SHA256,
-			Checksum: sha256Sum,
-		},
-	); err != nil {
-		if rerr := update.RollbackError(err); rerr != nil {
+var updateInProgress atomic.Uint32
+
+// Function to get the reader from an architecture
+func downloadBinary(u *url.URL, mode string) (binCompressed []byte, bin []byte, err error) {
+	transport := getUpdateTransport(30 * time.Second)
+	var reader io.ReadCloser
+	if u.Scheme == "https" || u.Scheme == "http" {
+		reader, err = getUpdateReaderFromURL(u, transport, mode)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		return nil, nil, fmt.Errorf("unsupported protocol scheme: %s", u.Scheme)
+	}
+	defer xhttp.DrainBody(reader)
+
+	b := bytebufferpool.Get()
+	bc := bytebufferpool.Get()
+	defer func() {
+		b.Reset()
+		bc.Reset()
+
+		bytebufferpool.Put(b)
+		bytebufferpool.Put(bc)
+	}()
+
+	w, err := zstd.NewWriter(bc)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if _, err = io.Copy(w, io.TeeReader(reader, b)); err != nil {
+		return nil, nil, err
+	}
+
+	w.Close()
+	return bc.Bytes(), b.Bytes(), nil
+}
+
+const (
+	// Update this whenever the official minisign pubkey is rotated.
+	defaultMinisignPubkey = "RWTx5Zr1tiHQLwG9keckT0c45M3AGeHD6IvimQHpyRywVWGbP1aVSGav"
+)
+
+func verifyBinary(u *url.URL, sha256Sum []byte, releaseInfo, mode string, reader io.Reader) (err error) {
+	if !updateInProgress.CompareAndSwap(0, 1) {
+		return errors.New("update already in progress")
+	}
+	defer updateInProgress.Store(0)
+
+	transport := getUpdateTransport(30 * time.Second)
+	opts := selfupdate.Options{
+		Hash:     crypto.SHA256,
+		Checksum: sha256Sum,
+	}
+
+	if err := opts.CheckPermissions(); err != nil {
+		return AdminError{
+			Code:       AdminUpdateApplyFailure,
+			Message:    fmt.Sprintf("server update failed with: %s, do not restart the servers yet", err),
+			StatusCode: http.StatusInternalServerError,
+		}
+	}
+
+	minisignPubkey := env.Get(envMinisignPubKey, defaultMinisignPubkey)
+	if minisignPubkey != "" {
+		v := selfupdate.NewVerifier()
+		u.Path = path.Dir(u.Path) + slashSeparator + releaseInfo + ".minisig"
+		if err = v.LoadFromURL(u.String(), minisignPubkey, transport); err != nil {
+			return AdminError{
+				Code:       AdminUpdateApplyFailure,
+				Message:    fmt.Sprintf("signature loading failed for %v with %v", u, err),
+				StatusCode: http.StatusInternalServerError,
+			}
+		}
+		opts.Verifier = v
+	}
+
+	if err = selfupdate.PrepareAndCheckBinary(reader, opts); err != nil {
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			return AdminError{
+				Code: AdminUpdateApplyFailure,
+				Message: fmt.Sprintf("Unable to update the binary at %s: %v",
+					filepath.Dir(pathErr.Path), pathErr.Err),
+				StatusCode: http.StatusForbidden,
+			}
+		}
+		return AdminError{
+			Code:       AdminUpdateApplyFailure,
+			Message:    err.Error(),
+			StatusCode: http.StatusInternalServerError,
+		}
+	}
+
+	return nil
+}
+
+func commitBinary() (err error) {
+	if !updateInProgress.CompareAndSwap(0, 1) {
+		return errors.New("update already in progress")
+	}
+	defer updateInProgress.Store(0)
+
+	opts := selfupdate.Options{}
+
+	if err = selfupdate.CommitBinary(opts); err != nil {
+		if rerr := selfupdate.RollbackError(err); rerr != nil {
 			return AdminError{
 				Code:       AdminUpdateApplyFailure,
 				Message:    fmt.Sprintf("Failed to rollback from bad update: %v", rerr),
