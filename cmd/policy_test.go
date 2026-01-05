@@ -1,18 +1,19 @@
-/*
- * MinIO Cloud Storage, (C) 2018 MinIO, Inc.
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
+// Copyright (c) 2015-2021 MinIO, Inc.
+//
+// This file is part of MinIO Object Storage stack
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 package cmd
 
@@ -20,41 +21,41 @@ import (
 	"reflect"
 	"testing"
 
-	miniogopolicy "github.com/minio/minio-go/v6/pkg/policy"
-	"github.com/minio/minio-go/v6/pkg/set"
-	"github.com/minio/minio/pkg/bucket/policy"
-	"github.com/minio/minio/pkg/bucket/policy/condition"
+	miniogopolicy "github.com/minio/minio-go/v7/pkg/policy"
+	"github.com/minio/minio-go/v7/pkg/set"
+	"github.com/minio/pkg/v3/policy"
+	"github.com/minio/pkg/v3/policy/condition"
 )
 
 func TestPolicySysIsAllowed(t *testing.T) {
-	p := &policy.Policy{
+	p := &policy.BucketPolicy{
 		Version: policy.DefaultVersion,
-		Statements: []policy.Statement{
-			policy.NewStatement(
+		Statements: []policy.BPStatement{
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.GetBucketLocationAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "")),
+				policy.NewResourceSet(policy.NewResource("mybucket")),
 				condition.NewFunctions(),
 			),
-			policy.NewStatement(
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.PutObjectAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "/myobject*")),
+				policy.NewResourceSet(policy.NewResource("mybucket/myobject*")),
 				condition.NewFunctions(),
 			),
 		},
 	}
 
-	anonGetBucketLocationArgs := policy.Args{
+	anonGetBucketLocationArgs := policy.BucketPolicyArgs{
 		AccountName:     "Q3AM3UQ867SPQQA43P2F",
 		Action:          policy.GetBucketLocationAction,
 		BucketName:      "mybucket",
 		ConditionValues: map[string][]string{},
 	}
 
-	anonPutObjectActionArgs := policy.Args{
+	anonPutObjectActionArgs := policy.BucketPolicyArgs{
 		AccountName: "Q3AM3UQ867SPQQA43P2F",
 		Action:      policy.PutObjectAction,
 		BucketName:  "mybucket",
@@ -65,7 +66,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 		ObjectName: "myobject",
 	}
 
-	anonGetObjectActionArgs := policy.Args{
+	anonGetObjectActionArgs := policy.BucketPolicyArgs{
 		AccountName:     "Q3AM3UQ867SPQQA43P2F",
 		Action:          policy.GetObjectAction,
 		BucketName:      "mybucket",
@@ -73,7 +74,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 		ObjectName:      "myobject",
 	}
 
-	getBucketLocationArgs := policy.Args{
+	getBucketLocationArgs := policy.BucketPolicyArgs{
 		AccountName:     "Q3AM3UQ867SPQQA43P2F",
 		Action:          policy.GetBucketLocationAction,
 		BucketName:      "mybucket",
@@ -81,7 +82,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 		IsOwner:         true,
 	}
 
-	putObjectActionArgs := policy.Args{
+	putObjectActionArgs := policy.BucketPolicyArgs{
 		AccountName: "Q3AM3UQ867SPQQA43P2F",
 		Action:      policy.PutObjectAction,
 		BucketName:  "mybucket",
@@ -93,7 +94,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 		ObjectName: "myobject",
 	}
 
-	getObjectActionArgs := policy.Args{
+	getObjectActionArgs := policy.BucketPolicyArgs{
 		AccountName:     "Q3AM3UQ867SPQQA43P2F",
 		Action:          policy.GetObjectAction,
 		BucketName:      "mybucket",
@@ -102,7 +103,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 		ObjectName:      "myobject",
 	}
 
-	yourbucketAnonGetObjectActionArgs := policy.Args{
+	yourbucketAnonGetObjectActionArgs := policy.BucketPolicyArgs{
 		AccountName:     "Q3AM3UQ867SPQQA43P2F",
 		Action:          policy.GetObjectAction,
 		BucketName:      "yourbucket",
@@ -110,7 +111,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 		ObjectName:      "yourobject",
 	}
 
-	yourbucketGetObjectActionArgs := policy.Args{
+	yourbucketGetObjectActionArgs := policy.BucketPolicyArgs{
 		AccountName:     "Q3AM3UQ867SPQQA43P2F",
 		Action:          policy.GetObjectAction,
 		BucketName:      "yourbucket",
@@ -120,7 +121,7 @@ func TestPolicySysIsAllowed(t *testing.T) {
 	}
 
 	testCases := []struct {
-		args           policy.Args
+		args           policy.BucketPolicyArgs
 		expectedResult bool
 	}{
 		{anonGetBucketLocationArgs, true},
@@ -147,34 +148,34 @@ func getReadOnlyStatement(bucketName, prefix string) []miniogopolicy.Statement {
 		{
 			Effect:    string(policy.Allow),
 			Principal: miniogopolicy.User{AWS: set.CreateStringSet("*")},
-			Resources: set.CreateStringSet(policy.NewResource(bucketName, "").String()),
+			Resources: set.CreateStringSet(policy.NewResource(bucketName).String()),
 			Actions:   set.CreateStringSet("s3:GetBucketLocation", "s3:ListBucket"),
 		},
 		{
 			Effect:    string(policy.Allow),
 			Principal: miniogopolicy.User{AWS: set.CreateStringSet("*")},
-			Resources: set.CreateStringSet(policy.NewResource(bucketName, prefix).String()),
+			Resources: set.CreateStringSet(policy.NewResource(bucketName + "/" + prefix).String()),
 			Actions:   set.CreateStringSet("s3:GetObject"),
 		},
 	}
 }
 
 func TestPolicyToBucketAccessPolicy(t *testing.T) {
-	case1Policy := &policy.Policy{
+	case1Policy := &policy.BucketPolicy{
 		Version: policy.DefaultVersion,
-		Statements: []policy.Statement{
-			policy.NewStatement(
+		Statements: []policy.BPStatement{
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.GetBucketLocationAction, policy.ListBucketAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "")),
+				policy.NewResourceSet(policy.NewResource("mybucket")),
 				condition.NewFunctions(),
 			),
-			policy.NewStatement(
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.GetObjectAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "/myobject*")),
+				policy.NewResourceSet(policy.NewResource("mybucket/myobject*")),
 				condition.NewFunctions(),
 			),
 		},
@@ -182,12 +183,12 @@ func TestPolicyToBucketAccessPolicy(t *testing.T) {
 
 	case1Result := &miniogopolicy.BucketAccessPolicy{
 		Version:    policy.DefaultVersion,
-		Statements: getReadOnlyStatement("mybucket", "/myobject*"),
+		Statements: getReadOnlyStatement("mybucket", "myobject*"),
 	}
 
-	case2Policy := &policy.Policy{
+	case2Policy := &policy.BucketPolicy{
 		Version:    policy.DefaultVersion,
-		Statements: []policy.Statement{},
+		Statements: []policy.BPStatement{},
 	}
 
 	case2Result := &miniogopolicy.BucketAccessPolicy{
@@ -195,21 +196,21 @@ func TestPolicyToBucketAccessPolicy(t *testing.T) {
 		Statements: []miniogopolicy.Statement{},
 	}
 
-	case3Policy := &policy.Policy{
+	case3Policy := &policy.BucketPolicy{
 		Version: "12-10-2012",
-		Statements: []policy.Statement{
-			policy.NewStatement(
+		Statements: []policy.BPStatement{
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.PutObjectAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "/myobject*")),
+				policy.NewResourceSet(policy.NewResource("mybucket/myobject*")),
 				condition.NewFunctions(),
 			),
 		},
 	}
 
 	testCases := []struct {
-		bucketPolicy   *policy.Policy
+		bucketPolicy   *policy.BucketPolicy
 		expectedResult *miniogopolicy.BucketAccessPolicy
 		expectErr      bool
 	}{
@@ -237,24 +238,24 @@ func TestPolicyToBucketAccessPolicy(t *testing.T) {
 func TestBucketAccessPolicyToPolicy(t *testing.T) {
 	case1PolicyInfo := &miniogopolicy.BucketAccessPolicy{
 		Version:    policy.DefaultVersion,
-		Statements: getReadOnlyStatement("mybucket", "/myobject*"),
+		Statements: getReadOnlyStatement("mybucket", "myobject*"),
 	}
 
-	case1Result := &policy.Policy{
+	case1Result := &policy.BucketPolicy{
 		Version: policy.DefaultVersion,
-		Statements: []policy.Statement{
-			policy.NewStatement(
+		Statements: []policy.BPStatement{
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.GetBucketLocationAction, policy.ListBucketAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "")),
+				policy.NewResourceSet(policy.NewResource("mybucket")),
 				condition.NewFunctions(),
 			),
-			policy.NewStatement(
+			policy.NewBPStatement("",
 				policy.Allow,
 				policy.NewPrincipal("*"),
 				policy.NewActionSet(policy.GetObjectAction),
-				policy.NewResourceSet(policy.NewResource("mybucket", "/myobject*")),
+				policy.NewResourceSet(policy.NewResource("mybucket/myobject*")),
 				condition.NewFunctions(),
 			),
 		},
@@ -265,9 +266,9 @@ func TestBucketAccessPolicyToPolicy(t *testing.T) {
 		Statements: []miniogopolicy.Statement{},
 	}
 
-	case2Result := &policy.Policy{
+	case2Result := &policy.BucketPolicy{
 		Version:    policy.DefaultVersion,
-		Statements: []policy.Statement{},
+		Statements: []policy.BPStatement{},
 	}
 
 	case3PolicyInfo := &miniogopolicy.BucketAccessPolicy{
@@ -277,7 +278,7 @@ func TestBucketAccessPolicyToPolicy(t *testing.T) {
 
 	testCases := []struct {
 		policyInfo     *miniogopolicy.BucketAccessPolicy
-		expectedResult *policy.Policy
+		expectedResult *policy.BucketPolicy
 		expectErr      bool
 	}{
 		{case1PolicyInfo, case1Result, false},
